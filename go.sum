@@ -1,5 +1,5 @@
-github.com/altshiftab/utils_go v1.125.2 h1:LUGe9goonRevOPi1HL9gpYMrdFBrxA8A3jMyxtXMndI=
-github.com/altshiftab/utils_go v1.125.2/go.mod h1:lNBqVAWMIhIISNz0pOQnsqRsCPg6S50Q62GH6slGBOk=
+github.com/altshiftab/utils_go v1.147.0 h1:u6WGb4XCEyiUwWNQUQR+siiyi109qQQcy6TEFm6N4rw=
+github.com/altshiftab/utils_go v1.147.0/go.mod h1:lNBqVAWMIhIISNz0pOQnsqRsCPg6S50Q62GH6slGBOk=
 github.com/cilium/ebpf v0.22.0 h1:v2ktp0roffpMOj2MMf3idtCQZOsAoC4BJbAJN+ke2bY=
 github.com/cilium/ebpf v0.22.0/go.mod h1:CDzZbe2hC5JjlDC+CY3KFCzlYwN4gbxppYM+Z10bQt4=
 github.com/go-quicktest/qt v1.101.1-0.20240301121107-c6c8733fa1e6 h1:teYtXy9B7y5lHTp8V9KPxpYRAVA7dozigQcMiBust1s=
