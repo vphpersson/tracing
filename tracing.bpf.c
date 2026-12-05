@@ -32,6 +32,7 @@ char __license[] SEC("license") = "Dual MIT/GPL";
 
 #define ARGLEN 32
 #define ARGSIZE 1024
+#define ARGS_SIZE (ARGLEN * ARGSIZE)
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -40,6 +41,9 @@ struct {
 
 struct execve_event {
     u64 timestamp_ns;
+	// What execve returned: 0, or a negative errno such as -ENOENT for each
+	// PATH entry an execvp-style lookup tried before the one that worked.
+	s64 return_value;
 
     u32 user_id;
     u32 group_id;
@@ -50,41 +54,42 @@ struct execve_event {
     u32 thread_id;
     // 0 for execve, 1 for execveat.
     u32 syscall_variant;
+    // 1 when the path could not be read from the caller's memory on entry,
+    // which is what a string in a page the caller has not touched since fork
+    // looks like (a library's constant). An exec that works reports the
+    // kernel's copy of the path in any case.
+    u32 filename_unreadable;
+    // 1 when an argument could not be read on entry; an exec that works then
+    // reports the arguments the kernel placed in the new program.
+    u32 args_unreadable;
+    // How many bytes of args are used.
+    u32 args_size;
+    // 1 when args are the kernel's: the new program's argument block.
+    u32 args_from_kernel;
+    // 1 when an interpreter handler (#! scripts, binfmt_misc) rewrote the
+    // arguments: the kernel's block then starts with the interpreter, and
+    // the path follows it in place of argv[0].
+    u32 argv_rewritten;
+    u32 pad;
+
     u8 process_title[TASK_COMM_LEN];
-
-	u8  filename[ARGSIZE];
-	u8  argv[ARGLEN][ARGSIZE];
-	// set to ARGLEN + 1 if there were more than ARGLEN arguments
-	u32 argc;
-	// What execve returned: 0, or a negative errno such as -ENOENT for each
-	// PATH entry an execvp-style lookup tried before the one that worked.
-	s64 return_value;
-
     u8 parent_executable_name[EXE_NAME_LEN];
     u8 parent_command_line[CMDLINE_LEN];
+    // The name of the new program's file, for an exec that worked: all there
+    // is of what an exec by descriptor alone ran.
+    u8 exe_name[EXE_NAME_LEN];
+
+	// What was run: the caller's string, or, for an exec that worked, the
+	// kernel's copy (see sched_process_exec). A NUL ends it; what follows the
+	// NUL is not part of it.
+	u8  filename[ARGSIZE];
+	// The arguments, each followed by a NUL, in args_size bytes. Last, so that
+	// only the bytes in use are submitted.
+	u8  args[ARGS_SIZE];
 };
 struct execve_event *unused2 __attribute__((unused));
 
-static struct execve_event zero_execve_event SEC(".rodata") = {
-    .timestamp_ns = 0,
-
-    .user_id = 0,
-    .group_id = 0,
-
-    .process_id = 0,
-    .parent_process_id = 0,
-    .thread_id = 0,
-    .syscall_variant = 0,
-    .process_title = {0},
-
-    .filename = {0},
-    .argv = {},
-    .argc = 0,
-    .return_value = 0,
-
-    .parent_executable_name = {0},
-    .parent_command_line = {0},
-};
+static struct execve_event zero_execve_event SEC(".rodata") = {};
 
 // An execve call between entry and exit, by calling task. The arguments can
 // only be read on entry and the result only on exit, so the event waits here.
@@ -103,10 +108,11 @@ struct {
     __uint(map_flags, BPF_F_NO_COMMON_LRU);
 } pending_execve_events SEC(".maps");
 
-// execve events lost, per CPU, by where: the call could not be staged; an exec
-// that worked had no staged entry by its exit (evicted); the ring buffer was
-// full; or a failed call had no staged entry, which is what a call refused
-// before the entry tracepoint looks like (a seccomp filter returning an errno).
+// execve events lost, per CPU, by where: the call could not be staged (no
+// entry in pending_execve_events); an exec that worked had no staged entry by
+// its exit (evicted); the ring buffer was full; or a failed call had no staged
+// entry, which is what a call refused before the entry tracepoint looks like (a
+// seccomp filter returning an errno).
 #define EXECVE_DROP_STAGE 0
 #define EXECVE_DROP_EVICTED 1
 #define EXECVE_DROP_RINGBUF 2
@@ -183,8 +189,6 @@ static __always_inline s32 stage_exec(const u8 *filename, const u8 *const *argv,
         return 1;
     }
 
-    s32 ret = 0;
-
     event->timestamp_ns = timestamp_ns;
     event->syscall_variant = syscall_variant;
 
@@ -216,39 +220,38 @@ static __always_inline s32 stage_exec(const u8 *filename, const u8 *const *argv,
     }
 
     // Write the filename in addition to argv[0] because the filename contains the full path to the file which could
-    // be more useful in some situations.
-    ret = bpf_probe_read_user_str(&event->filename, sizeof(event->filename), filename);
-    if (ret < 0) {
-        bpf_map_delete_elem(&pending_execve_events, &task_key);
-        count_execve_drop(EXECVE_DROP_STAGE);
-        return 1;
+    // be more useful in some situations. A path that cannot be read is no reason to lose the call: the read cannot
+    // fault in a page, so a string the caller has not touched since fork (a library's constant, as pam_unix's path
+    // to unix_chkpwd) reads as unreadable, and a caller could place one there on purpose. An exec that works
+    // reports the kernel's copy instead (sched_process_exec).
+    if (bpf_probe_read_user_str(&event->filename, sizeof(event->filename), filename) < 0) {
+        event->filename_unreadable = 1;
     }
 
+    // The arguments, packed one after another, each with its NUL. At most ARGLEN of them, each cut at ARGSIZE.
+    u32 offset = 0;
     for (u32 i = 0; i < ARGLEN; i++) {
-        if (!(&argv[i])) {
-            goto done;
-        }
-
         const u8 *argp = NULL;
-        ret = bpf_probe_read_user(&argp, sizeof(argp), &argv[i]);
-        if (ret || !argp) {
-            goto done;
+        if (bpf_probe_read_user(&argp, sizeof(argp), &argv[i])) {
+            event->args_unreadable = 1;
+            break;
+        }
+        if (!argp) {
+            break;
         }
 
-        ret = bpf_probe_read_user_str(event->argv[i], sizeof(event->argv[i]), argp);
-        if (ret < 0) {
-            goto done;
+        if (offset > ARGS_SIZE - ARGSIZE) {
+            break;
         }
-
-        event->argc++;
+        s64 length = bpf_probe_read_user_str(&event->args[offset], ARGSIZE, argp);
+        if (length <= 0) {
+            event->args_unreadable = 1;
+            break;
+        }
+        offset += (u32) length;
     }
+    event->args_size = offset;
 
-    // This won't get hit if we `goto done` in the loop above. This is to signify
-    // to userspace that we couldn't copy all of the arguments because it
-    // exceeded ARGLEN.
-    event->argc++;
-
-done:
     return 0;
 }
 
@@ -265,11 +268,56 @@ s32 enter_execveat(struct exec_at_info *execveat_ctx) {
     return stage_exec(execveat_ctx->filename, execveat_ctx->argv, 1);
 }
 
+// Once an exec has succeeded, in the task that made it, with the new program in
+// place and before the call returns, the event takes the kernel's copies of
+// what was run. The path is bprm->filename: the caller's string, which no
+// other thread of the caller can change any more, readable whatever the
+// caller's memory looked like on entry. Relative to a directory descriptor
+// it is the kernel's form of it, /dev/fd/<fd>/<path>, and an exec by
+// descriptor alone is /dev/fd/<fd>, for which the exit hook records the name
+// of the file. The arguments, when one could not be read on entry, are the
+// block the kernel placed on the new program's stack, whose pages are
+// present since the kernel just wrote them; an interpreter handler has
+// rewritten them when bprm->interp is no longer bprm->filename.
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(sched_process_exec, struct task_struct *task, pid_t old_pid, struct linux_binprm *bprm) {
+    u64 task_key = (u64) bpf_get_current_task();
+
+    struct execve_event *event = bpf_map_lookup_elem(&pending_execve_events, &task_key);
+    if (!event) {
+        return 0;
+    }
+
+    const char *filename = BPF_CORE_READ(bprm, filename);
+    const char *interp = BPF_CORE_READ(bprm, interp);
+    bpf_probe_read_kernel_str(&event->filename, sizeof(event->filename), filename);
+    event->filename_unreadable = 0;
+
+    if (event->args_unreadable) {
+        unsigned long arg_start = BPF_CORE_READ(task, mm, arg_start);
+        unsigned long arg_end = BPF_CORE_READ(task, mm, arg_end);
+        u64 size = arg_end > arg_start ? arg_end - arg_start : 0;
+        if (size > ARGS_SIZE) {
+            size = ARGS_SIZE;
+        }
+        // A read that fails zeroes what it was to fill, so the arguments read on entry are gone either way.
+        event->args_size = 0;
+        if (size > 0 && bpf_probe_read_user(&event->args, size, (void *) arg_start) == 0) {
+            event->args_size = size;
+            event->args_from_kernel = 1;
+            event->argv_rewritten = interp != filename;
+        }
+    }
+
+    return 0;
+}
+
 // The event of the call, now with its result. After a successful exec this runs
 // in the new program, in the same task. It is attached to the exit of both
-// calls, and a successful execveat exits through sys_exit_execve. An exec by
-// descriptor alone (AT_EMPTY_PATH) has no path, so the one of what it ran is
-// filled in from the new image.
+// calls, and a successful execveat exits through sys_exit_execve. The name of
+// the new program's file is recorded for an exec that worked, since an exec by
+// descriptor alone has no path of its own. Only the arguments in use are
+// submitted.
 SEC("tracepoint/syscalls/sys_exit_execve")
 s32 exit_execve(struct exec_exit_info *exit_ctx) {
     u64 task_key = (u64) bpf_get_current_task();
@@ -281,12 +329,17 @@ s32 exit_execve(struct exec_exit_info *exit_ctx) {
     }
 
     event->return_value = exit_ctx->ret;
-    if (exit_ctx->ret == 0 && event->filename[0] == 0) {
+    if (exit_ctx->ret == 0) {
         struct task_struct *task = (struct task_struct *)bpf_get_current_task();
         const u8 *exe = BPF_CORE_READ(task, mm, exe_file, f_path.dentry, d_name.name);
-        bpf_probe_read_kernel_str(&event->filename, sizeof(event->filename), exe);
+        bpf_probe_read_kernel_str(&event->exe_name, sizeof(event->exe_name), exe);
     }
-    if (bpf_ringbuf_output(&execve_events, event, sizeof(*event), 0)) {
+
+    u32 args_size = event->args_size;
+    if (args_size > ARGS_SIZE) {
+        args_size = ARGS_SIZE;
+    }
+    if (bpf_ringbuf_output(&execve_events, event, offsetof(struct execve_event, args) + args_size, 0)) {
         count_execve_drop(EXECVE_DROP_RINGBUF);
     }
     bpf_map_delete_elem(&pending_execve_events, &task_key);

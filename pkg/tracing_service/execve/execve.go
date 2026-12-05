@@ -16,12 +16,21 @@ import (
 	"iter"
 	"log/slog"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
 
 // execveatVariant marks an event of an execveat call, which runs a file by descriptor as well as by path.
 const execveatVariant = 1
+
+// syscallsGroup is the tracepoint group of the system calls' entries and exits.
+const syscallsGroup = "syscalls"
+
+// maxInterpreterArgs is how many arguments an interpreter handler puts before the path: the interpreter, and
+// optionally the one argument a #! line or a binfmt_misc entry gives it.
+const maxInterpreterArgs = 2
 
 func EnrichWithExecveEvent(base *schema.Base, event *tracing_service.BpfExecveEvent) error {
 	if base == nil {
@@ -48,20 +57,17 @@ func EnrichWithExecveEvent(base *schema.Base, event *tracing_service.BpfExecveEv
 		event.GroupId,
 	)
 
-	executable := string(bytes.TrimRight(event.Filename[:], "\x00"))
-
-	// An exec by descriptor alone that failed has no path; its argv[0] is all there is of what was run.
-	first := executable
-	if first == "" && event.Argc > 0 {
-		first = string(bytes.TrimRight(event.Argv[0][:], "\x00"))
-	}
-	argvStrings := []string{first}
-	for i := uint32(1); i < event.Argc && int(i) < len(event.Argv); i++ {
-		argString := string(bytes.TrimRight(event.Argv[i][:], "\x00"))
-		if argString != "" {
-			argvStrings = append(argvStrings, argString)
+	path := cString(event.Filename[:])
+	executable := path
+	// An exec by descriptor alone has no path of its own: the kernel's form of one, /dev/fd/<fd>, says only which
+	// descriptor it was. The name of the file says what ran.
+	if event.SyscallVariant == execveatVariant && isDescriptorPath(path) {
+		if name := cString(event.ExeName[:]); name != "" {
+			executable = name
 		}
 	}
+
+	argvStrings := commandOf(event, path, executable)
 
 	ecsProcess := base.Process
 	if ecsProcess == nil {
@@ -129,14 +135,89 @@ func EnrichWithExecveEvent(base *schema.Base, event *tracing_service.BpfExecveEv
 	return nil
 }
 
+// cString is the string a NUL ends in a fixed-width field. Bytes after the NUL are not part of it: a field the
+// kernel's copy overwrote in place keeps the tail of what was there before.
+func cString(field []byte) string {
+	if index := bytes.IndexByte(field, 0); index >= 0 {
+		field = field[:index]
+	}
+	return string(field)
+}
+
+// isDescriptorPath reports whether path is the kernel's path of an exec by descriptor alone: /dev/fd/<fd>, with
+// nothing after the number.
+func isDescriptorPath(path string) bool {
+	number, found := strings.CutPrefix(path, "/dev/fd/")
+	if !found || number == "" {
+		return false
+	}
+	for _, character := range number {
+		if character < '0' || character > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// commandOf is what process.args reports: the executable standing in for argv[0], then the arguments. A call that
+// failed with a path that could not be read, or an exec by descriptor alone that failed, has no executable; its
+// argv[0] is all there is of what was run.
+//
+// Arguments the kernel gave (args_from_kernel) after an interpreter handler rewrote them (#! scripts, binfmt_misc)
+// start with the interpreter and its argument, followed by the path in place of argv[0]; the caller's arguments
+// are what follows the path. If the path is not where it should be, the kernel's arguments are reported as they
+// are rather than guessed at.
+func commandOf(event *tracing_service.BpfExecveEvent, path string, executable string) []string {
+	args := argsOf(event)
+
+	if event.ArgsFromKernel != 0 && event.ArgvRewritten != 0 {
+		if path == "" || len(args) < 2 {
+			return args
+		}
+		index := slices.Index(args[1:min(len(args), maxInterpreterArgs+1)], path)
+		if index < 0 {
+			return args
+		}
+		args = args[index+1:]
+	}
+
+	first := executable
+	if first == "" && len(args) > 0 {
+		first = args[0]
+	}
+	command := []string{first}
+	if len(args) > 1 {
+		command = append(command, args[1:]...)
+	}
+	return command
+}
+
+// argsOf is the arguments of an event: each followed by a NUL, in the first ArgsSize bytes of Args. A last argument
+// the size cut short is kept as far as it goes.
+func argsOf(event *tracing_service.BpfExecveEvent) []string {
+	raw := event.Args[:min(int(event.ArgsSize), len(event.Args))]
+	if len(raw) == 0 {
+		return nil
+	}
+
+	parts := bytes.Split(bytes.TrimSuffix(raw, []byte{0}), []byte{0})
+	args := make([]string, 0, len(parts))
+	for _, part := range parts {
+		args = append(args, string(part))
+	}
+	return args
+}
+
 // Run reports execve and execveat calls with what they returned. enterProgram and enterAtProgram read the arguments
-// on entry and exitProgram submits the event on exit; the failed attempts of a PATH search are folded into the exec
+// on entry, execProgram replaces what the caller's memory could not give with the kernel's copy once an exec has
+// worked, and exitProgram submits the event on exit; the failed attempts of a PATH search are folded into the exec
 // that worked (see collapser), so a failure is reported up to lookupWindow after it happened. dropsMap counts the
 // events the eBPF side lost, which are logged.
 func Run(
 	ctx context.Context,
 	enterProgram *ebpf.Program,
 	enterAtProgram *ebpf.Program,
+	execProgram *ebpf.Program,
 	exitProgram *ebpf.Program,
 	ebpfMap *ebpf.Map,
 	dropsMap *ebpf.Map,
@@ -152,6 +233,11 @@ func Run(
 			return
 		}
 
+		if execProgram == nil {
+			yield(nil, altshiftErrors.NewWithTrace(nil_error.New("exec program")))
+			return
+		}
+
 		if exitProgram == nil {
 			yield(nil, altshiftErrors.NewWithTrace(nil_error.New("exit program")))
 			return
@@ -164,6 +250,22 @@ func Run(
 
 		// The enter of execve is attached by the receiver below. A successful execveat exits through
 		// sys_exit_execve, a failed one through sys_exit_execveat, so the exit program goes on both.
+		// The exec program is a BTF tracepoint (sched_process_exec, which hands it the binprm), attached by its own
+		// attach target.
+		execLink, err := link.AttachTracing(link.TracingOptions{Program: execProgram})
+		if err != nil {
+			yield(nil, altshiftErrors.NewWithTrace(fmt.Errorf("link attach tracing: %w", err), execProgram))
+			return
+		}
+		defer func() {
+			if err := execLink.Close(); err != nil {
+				slog.WarnContext(
+					altshiftContext.WithError(ctx, altshiftErrors.NewWithTrace(fmt.Errorf("tracing link close: %w", err), execLink)),
+					"An error occurred when closing a tracing link.",
+				)
+			}
+		}()
+
 		for _, tracepoint := range []struct {
 			name    string
 			program *ebpf.Program
@@ -172,7 +274,7 @@ func Run(
 			{name: "sys_exit_execve", program: exitProgram},
 			{name: "sys_exit_execveat", program: exitProgram},
 		} {
-			tracepointLink, err := link.Tracepoint("syscalls", tracepoint.name, tracepoint.program, nil)
+			tracepointLink, err := link.Tracepoint(syscallsGroup, tracepoint.name, tracepoint.program, nil)
 			if err != nil {
 				yield(nil, altshiftErrors.NewWithTrace(fmt.Errorf("link tracepoint: %w", err), tracepoint.name))
 				return
@@ -235,10 +337,11 @@ func Run(
 		}
 
 		// In order: the collapser relies on a process's attempts arriving as it made them.
-		err := tracing.RunTracepointOrderedMapReceiver(
+		// Prefix: only the bytes in use of an event's arguments are submitted.
+		err = tracing.RunTracepointOrderedPrefixMapReceiver(
 			receiverCtx,
 			enterProgram,
-			"syscalls",
+			syscallsGroup,
 			"sys_enter_execve",
 			ebpfMap,
 			func(event *tracing_service.BpfExecveEvent) {

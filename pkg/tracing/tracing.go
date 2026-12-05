@@ -6,12 +6,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"reflect"
 	"strconv"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	altshiftContext "github.com/altshiftab/utils_go/pkg/context"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
@@ -59,15 +62,88 @@ func ConvertEbpfTimestampToIso8601(timestamp uint64, bootTime time.Time) string 
 
 // RunMapReceiver decodes each record of a ring buffer concurrently and runs callback on it, in no particular order.
 func RunMapReceiver[T any](ctx context.Context, ebpfMap *ebpf.Map, callback func(*T)) error {
-	return runMapReceiver(ctx, ebpfMap, callback, false)
+	return runMapReceiver(ctx, ebpfMap, callback, receiverOptions{})
 }
 
 // RunOrderedMapReceiver is RunMapReceiver with the callbacks run one at a time, in the order the records were read.
 func RunOrderedMapReceiver[T any](ctx context.Context, ebpfMap *ebpf.Map, callback func(*T)) error {
-	return runMapReceiver(ctx, ebpfMap, callback, true)
+	return runMapReceiver(ctx, ebpfMap, callback, receiverOptions{ordered: true})
 }
 
-func runMapReceiver[T any](ctx context.Context, ebpfMap *ebpf.Map, callback func(*T), ordered bool) error {
+// receiverOptions are how a receiver treats the records it reads.
+type receiverOptions struct {
+	// ordered runs the callbacks one at a time, in the order the records were read.
+	ordered bool
+	// prefix accepts a record shorter than its type: the eBPF side submits only the bytes in use of an event that
+	// ends in a variable-length tail. The bytes left out read as zero.
+	prefix bool
+}
+
+// recordLayout is how the records of a type are read.
+type recordLayout struct {
+	// size is the size of a whole record.
+	size int
+	// copyable is set when a record is the memory image of the type, which a type bpf2go generates is: integers and
+	// arrays of them in the C layout, in native byte order. Such a record is copied in rather than decoded field by
+	// field, which costs a ~35 KB execve event ~150 µs.
+	copyable bool
+}
+
+func layoutOf[T any]() recordLayout {
+	var zero T
+	size := binary.Size(&zero)
+	return recordLayout{
+		size:     size,
+		copyable: size > 0 && uintptr(size) == unsafe.Sizeof(zero) && plainData(reflect.TypeFor[T]()),
+	}
+}
+
+// plainData reports whether every value of t is valid for any bytes: integers, floats, and arrays and structs of
+// them. Not a bool, whose only valid bytes are 0 and 1, nor anything holding a pointer.
+func plainData(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	case reflect.Array:
+		return plainData(t.Elem())
+	case reflect.Struct:
+		for field := range t.Fields() {
+			if !plainData(field.Type) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// decodeRecord reads a record into a T. A record shorter than T is read only with prefix, as if padded with zeros.
+func decodeRecord[T any](raw []byte, layout recordLayout, prefix bool) (*T, error) {
+	if len(raw) < layout.size && !prefix {
+		return nil, io.ErrUnexpectedEOF
+	}
+
+	var event T
+	if layout.copyable {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&event)), layout.size), raw)
+		return &event, nil
+	}
+
+	if len(raw) < layout.size {
+		padded := make([]byte, layout.size)
+		copy(padded, raw)
+		raw = padded
+	}
+	if err := binary.Read(bytes.NewReader(raw), binary.NativeEndian, &event); err != nil {
+		return nil, err
+	}
+	return &event, nil
+}
+
+func runMapReceiver[T any](ctx context.Context, ebpfMap *ebpf.Map, callback func(*T), options receiverOptions) error {
 	if ebpfMap == nil {
 		return nil_error.New("ebpf map")
 	}
@@ -104,9 +180,10 @@ func runMapReceiver[T any](ctx context.Context, ebpfMap *ebpf.Map, callback func
 	}()
 
 	var delivery *orderedDelivery[T]
-	if ordered {
+	if options.ordered {
 		delivery = newOrderedDelivery(callback)
 	}
+	layout := layoutOf[T]()
 
 	for seq := uint64(0); ; seq++ {
 		record, err := ringbufReader.Read()
@@ -120,9 +197,7 @@ func runMapReceiver[T any](ctx context.Context, ebpfMap *ebpf.Map, callback func
 
 		if callback != nil {
 			go func() {
-				var event T
-
-				err := binary.Read(bytes.NewBuffer(record.RawSample), binary.NativeEndian, &event)
+				event, err := decodeRecord[T](record.RawSample, layout, options.prefix)
 				if err != nil {
 					slog.ErrorContext(
 						altshiftContext.WithError(
@@ -141,10 +216,10 @@ func runMapReceiver[T any](ctx context.Context, ebpfMap *ebpf.Map, callback func
 				}
 
 				if delivery != nil {
-					delivery.deliver(seq, &event)
+					delivery.deliver(seq, event)
 					return
 				}
-				callback(&event)
+				callback(event)
 			}()
 		}
 	}
@@ -193,7 +268,7 @@ func RunTracepointMapReceiver[T any](
 	ebpfMap *ebpf.Map,
 	callback func(*T),
 ) error {
-	return runTracepointMapReceiver(ctx, program, group, name, ebpfMap, callback, false)
+	return runTracepointMapReceiver(ctx, program, group, name, ebpfMap, callback, receiverOptions{})
 }
 
 // RunTracepointOrderedMapReceiver is RunTracepointMapReceiver with the callbacks run in the order the records were
@@ -206,7 +281,29 @@ func RunTracepointOrderedMapReceiver[T any](
 	ebpfMap *ebpf.Map,
 	callback func(*T),
 ) error {
-	return runTracepointMapReceiver(ctx, program, group, name, ebpfMap, callback, true)
+	return runTracepointMapReceiver(ctx, program, group, name, ebpfMap, callback, receiverOptions{ordered: true})
+}
+
+// RunTracepointOrderedPrefixMapReceiver is RunTracepointOrderedMapReceiver for records that may be shorter than T:
+// the eBPF side submits only the bytes in use of an event that ends in a variable-length tail, and the bytes left
+// out read as zero.
+func RunTracepointOrderedPrefixMapReceiver[T any](
+	ctx context.Context,
+	program *ebpf.Program,
+	group string,
+	name string,
+	ebpfMap *ebpf.Map,
+	callback func(*T),
+) error {
+	return runTracepointMapReceiver(
+		ctx,
+		program,
+		group,
+		name,
+		ebpfMap,
+		callback,
+		receiverOptions{ordered: true, prefix: true},
+	)
 }
 
 func runTracepointMapReceiver[T any](
@@ -216,7 +313,7 @@ func runTracepointMapReceiver[T any](
 	name string,
 	ebpfMap *ebpf.Map,
 	callback func(*T),
-	ordered bool,
+	options receiverOptions,
 ) error {
 	if program == nil {
 		return nil
@@ -253,7 +350,7 @@ func runTracepointMapReceiver[T any](
 		}
 	}()
 
-	if err = runMapReceiver(ctx, ebpfMap, callback, ordered); err != nil {
+	if err = runMapReceiver(ctx, ebpfMap, callback, options); err != nil {
 		return fmt.Errorf("run map receiver: %w", err)
 	}
 

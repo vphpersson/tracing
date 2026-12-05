@@ -90,20 +90,25 @@ type BpfDestroyConnectionEvent struct {
 type BpfExecveEvent struct {
 	_                    structs.HostLayout
 	TimestampNs          uint64
+	ReturnValue          int64
 	UserId               uint32
 	GroupId              uint32
 	ProcessId            uint32
 	ParentProcessId      uint32
 	ThreadId             uint32
 	SyscallVariant       uint32
+	FilenameUnreadable   uint32
+	ArgsUnreadable       uint32
+	ArgsSize             uint32
+	ArgsFromKernel       uint32
+	ArgvRewritten        uint32
+	Pad                  uint32
 	ProcessTitle         [16]uint8
-	Filename             [1024]uint8
-	Argv                 [32][1024]uint8
-	Argc                 uint32
-	_                    [4]byte
-	ReturnValue          int64
 	ParentExecutableName [256]uint8
 	ParentCommandLine    [256]uint8
+	ExeName              [256]uint8
+	Filename             [1024]uint8
+	Args                 [32768]uint8
 }
 
 type BpfFileOpenEvent struct {
@@ -240,6 +245,7 @@ const (
 	bpfProgEnterExecveat                = "enter_execveat"
 	bpfProgExitExecve                   = "exit_execve"
 	bpfProgNfCtHelperDestroy            = "nf_ct_helper_destroy"
+	bpfProgSchedProcessExec             = "sched_process_exec"
 	bpfProgTcpConnect                   = "tcp_connect"
 	bpfProgTcpDoneWithError             = "tcp_done_with_error"
 	bpfProgTcpFinishConnect             = "tcp_finish_connect"
@@ -311,6 +317,7 @@ type BpfProgramSpecs struct {
 	EnterExecveat         *ebpf.ProgramSpec `ebpf:"enter_execveat"`
 	ExitExecve            *ebpf.ProgramSpec `ebpf:"exit_execve"`
 	NfCtHelperDestroy     *ebpf.ProgramSpec `ebpf:"nf_ct_helper_destroy"`
+	SchedProcessExec      *ebpf.ProgramSpec `ebpf:"sched_process_exec"`
 	TcpConnect            *ebpf.ProgramSpec `ebpf:"tcp_connect"`
 	TcpDoneWithError      *ebpf.ProgramSpec `ebpf:"tcp_done_with_error"`
 	TcpFinishConnect      *ebpf.ProgramSpec `ebpf:"tcp_finish_connect"`
@@ -449,6 +456,7 @@ type BpfPrograms struct {
 	EnterExecveat         *ebpf.Program `ebpf:"enter_execveat"`
 	ExitExecve            *ebpf.Program `ebpf:"exit_execve"`
 	NfCtHelperDestroy     *ebpf.Program `ebpf:"nf_ct_helper_destroy"`
+	SchedProcessExec      *ebpf.Program `ebpf:"sched_process_exec"`
 	TcpConnect            *ebpf.Program `ebpf:"tcp_connect"`
 	TcpDoneWithError      *ebpf.Program `ebpf:"tcp_done_with_error"`
 	TcpFinishConnect      *ebpf.Program `ebpf:"tcp_finish_connect"`
@@ -468,6 +476,7 @@ func (p *BpfPrograms) Close() error {
 		p.EnterExecveat,
 		p.ExitExecve,
 		p.NfCtHelperDestroy,
+		p.SchedProcessExec,
 		p.TcpConnect,
 		p.TcpDoneWithError,
 		p.TcpFinishConnect,

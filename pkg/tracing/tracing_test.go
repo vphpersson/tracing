@@ -1,11 +1,15 @@
 package tracing
 
 import (
+	"encoding/binary"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/altshiftab/utils_go/pkg/schema"
+	"github.com/vphpersson/tracing/pkg/tracing_service"
 )
 
 func TestGetBootTime(t *testing.T) {
@@ -382,5 +386,110 @@ func TestEnrichWithProcessInformationTitleNullTrimmed(t *testing.T) {
 
 	if base.Process.Title != "cat" {
 		t.Fatalf("expected title %q, got %q", "cat", base.Process.Title)
+	}
+}
+
+func TestDecodeRecord(t *testing.T) {
+	t.Parallel()
+
+	// copyable is read by copying; decoded, whose bool is not plain data, field by field. Both lay out as a uint32
+	// count and eight bytes.
+	type copyable struct {
+		Size uint32
+		Tail [8]uint8
+	}
+	type decoded struct {
+		Size uint32
+		Tail [7]uint8
+		Flag bool
+	}
+
+	full := make([]byte, 12)
+	binary.NativeEndian.PutUint32(full, 3)
+	copy(full[4:], "abc")
+	full[11] = 1
+
+	testCases := []struct {
+		name    string
+		raw     []byte
+		prefix  bool
+		want    copyable
+		wantErr bool
+	}{
+		{name: "whole record", raw: full, want: copyable{Size: 3, Tail: [8]uint8{'a', 'b', 'c', 0, 0, 0, 0, 1}}},
+		{name: "whole record, prefix", raw: full, prefix: true, want: copyable{Size: 3, Tail: [8]uint8{'a', 'b', 'c', 0, 0, 0, 0, 1}}},
+		{name: "short record, prefix: the rest reads as zero", raw: full[:7], prefix: true, want: copyable{Size: 3, Tail: [8]uint8{'a', 'b', 'c'}}},
+		{name: "short record without prefix is an error", raw: full[:7], wantErr: true},
+		{name: "empty record, prefix", raw: nil, prefix: true, want: copyable{}},
+		{name: "a longer record is read as far as the type goes", raw: append(slices.Clone(full), 9, 9), want: copyable{Size: 3, Tail: [8]uint8{'a', 'b', 'c', 0, 0, 0, 0, 1}}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := slices.Clone(testCase.raw)
+
+			copied, copyErr := decodeRecord[copyable](raw, layoutOf[copyable](), testCase.prefix)
+			fieldwise, fieldErr := decodeRecord[decoded](raw, layoutOf[decoded](), testCase.prefix)
+			if testCase.wantErr {
+				if copyErr == nil || fieldErr == nil {
+					t.Fatalf("errors %v and %v, want both", copyErr, fieldErr)
+				}
+				return
+			}
+			if copyErr != nil || fieldErr != nil {
+				t.Fatalf("errors %v and %v", copyErr, fieldErr)
+			}
+
+			if *copied != testCase.want {
+				t.Errorf("copied %+v, want %+v", *copied, testCase.want)
+			}
+			wantDecoded := decoded{Size: testCase.want.Size, Flag: testCase.want.Tail[7] != 0}
+			copy(wantDecoded.Tail[:], testCase.want.Tail[:7])
+			if *fieldwise != wantDecoded {
+				t.Errorf("decoded %+v, want %+v", *fieldwise, wantDecoded)
+			}
+			if !slices.Equal(raw, testCase.raw) {
+				t.Errorf("the record was changed: %v, was %v", raw, testCase.raw)
+			}
+		})
+	}
+}
+
+func TestLayoutOf(t *testing.T) {
+	t.Parallel()
+
+	type withBool struct{ Flag bool }
+	type withPointer struct{ Next *uint32 }
+	type withPadding struct {
+		Small uint8
+		Large uint64
+	}
+
+	testCases := []struct {
+		name         string
+		layout       recordLayout
+		wantSize     int
+		wantCopyable bool
+	}{
+		{name: "an execve event is copied", layout: layoutOf[tracing_service.BpfExecveEvent](), wantSize: int(unsafe.Sizeof(tracing_service.BpfExecveEvent{})), wantCopyable: true},
+		{name: "integers and arrays", layout: layoutOf[struct {
+			A uint32
+			B [4]int16
+		}](), wantSize: 12, wantCopyable: true},
+		{name: "a bool is decoded", layout: layoutOf[withBool](), wantSize: 1, wantCopyable: false},
+		{name: "a pointer is not fixed size", layout: layoutOf[withPointer](), wantSize: -1, wantCopyable: false},
+		{name: "implicit padding is decoded", layout: layoutOf[withPadding](), wantSize: 9, wantCopyable: false},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if testCase.layout.size != testCase.wantSize || testCase.layout.copyable != testCase.wantCopyable {
+				t.Errorf("%+v, want size %d, copyable %v", testCase.layout, testCase.wantSize, testCase.wantCopyable)
+			}
+		})
 	}
 }

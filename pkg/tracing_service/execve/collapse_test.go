@@ -169,6 +169,19 @@ func TestCollapser(t *testing.T) {
 			},
 		},
 		{
+			name: "failures whose paths could not be read are not one lookup",
+			calls: []*attempt{
+				call(1, "", syscall.ENOENT, 0),
+				call(1, "", syscall.EACCES, 10*time.Microsecond),
+				call(1, "/usr/bin/ls", 0, 20*time.Microsecond),
+			},
+			expected: []expected{
+				{executable: "", outcome: "failure", errorCode: "ENOENT"},
+				{executable: "", outcome: "failure", errorCode: "EACCES"},
+				{executable: "/usr/bin/ls", outcome: "success"},
+			},
+		},
+		{
 			name:     "a failure still pending is expired by the clock",
 			calls:    []*attempt{call(1, "/usr/bin/nc", syscall.ENOENT, 0)},
 			expireAt: 3 * time.Second,

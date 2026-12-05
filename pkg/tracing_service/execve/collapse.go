@@ -75,10 +75,14 @@ func (c *collapser) add(a *attempt) []*tracing_service.EventResult {
 }
 
 // sameLookup reports whether a continues the lookup of group: the same command looked for in another directory,
-// or, after ENOEXEC, the interpreter execvp falls back to for a script with no #! line.
+// or, after ENOEXEC, the interpreter execvp falls back to for a script with no #! line. An attempt whose path could
+// not be read has no executable, and nothing says it looked for the same command as another.
 func sameLookup(group []*attempt, a *attempt) bool {
 	if group[len(group)-1].errno == syscall.ENOEXEC && a.errno == 0 {
 		return true
+	}
+	if group[0].executable == "" || a.executable == "" {
+		return false
 	}
 	return filepath.Base(group[0].executable) == filepath.Base(a.executable)
 }

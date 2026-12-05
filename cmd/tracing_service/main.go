@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	altshiftErrgroup "github.com/altshiftab/utils_go/pkg/sync/errgroup"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	altshiftLog "github.com/altshiftab/utils_go/pkg/log"
 	altshiftErrorLogger "github.com/altshiftab/utils_go/pkg/log/error_logger"
@@ -29,7 +30,6 @@ import (
 	tcpResetTracing "github.com/vphpersson/tracing/pkg/tracing_service/tcp_reset"
 	tcpRetransmissionTracing "github.com/vphpersson/tracing/pkg/tracing_service/tcp_retransmission"
 	tcpSetStateTracing "github.com/vphpersson/tracing/pkg/tracing_service/tcp_set_state"
-	"golang.org/x/sync/errgroup"
 )
 
 const dataset = "tracing"
@@ -78,7 +78,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	errGroup, errGroupCtx := errgroup.WithContext(ctx)
+	errGroup, errGroupCtx := altshiftErrgroup.WithContext(ctx)
 
 	stopper := make(chan os.Signal, 1)
 	signal.Notify(stopper, os.Interrupt, syscall.SIGTERM)
@@ -173,6 +173,7 @@ func main() {
 			errGroupCtx,
 			objs.EnterExecve,
 			objs.EnterExecveat,
+			objs.SchedProcessExec,
 			objs.ExitExecve,
 			objs.ExecveEvents,
 			objs.ExecveDrops,
