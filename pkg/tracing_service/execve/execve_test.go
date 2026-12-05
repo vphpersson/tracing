@@ -266,7 +266,7 @@ func TestCString(t *testing.T) {
 	}
 }
 
-func TestIsDescriptorPath(t *testing.T) {
+func TestIsLinkPath(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
@@ -279,7 +279,17 @@ func TestIsDescriptorPath(t *testing.T) {
 		{name: "no number", path: "/dev/fd/", want: false},
 		{name: "relative to a directory descriptor", path: "/dev/fd/3/job.sh", want: false},
 		{name: "not a number", path: "/dev/fd/x", want: false},
-		{name: "another prefix", path: "/proc/self/fd/3", want: false},
+		{name: "a descriptor of this process", path: "/proc/self/fd/15", want: true},
+		{name: "a descriptor of this thread", path: "/proc/thread-self/fd/15", want: true},
+		{name: "a descriptor of a process by number", path: "/proc/4242/fd/7", want: true},
+		{name: "this process's executable", path: "/proc/self/exe", want: true},
+		{name: "a process's executable by number", path: "/proc/4242/exe", want: true},
+		{name: "past a descriptor of a process", path: "/proc/self/fd/15/x", want: false},
+		{name: "a descriptor of no process", path: "/proc/x/fd/15", want: false},
+		{name: "a descriptor with no number", path: "/proc/self/fd/", want: false},
+		{name: "another file of a process", path: "/proc/self/cwd", want: false},
+		{name: "a process and nothing more", path: "/proc/self", want: false},
+		{name: "a program of that name", path: "/usr/bin/exe", want: false},
 		{name: "empty", path: "", want: false},
 	}
 
@@ -287,7 +297,7 @@ func TestIsDescriptorPath(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := isDescriptorPath(testCase.path); got != testCase.want {
+			if got := isLinkPath(testCase.path); got != testCase.want {
 				t.Errorf("%q: %t, want %t", testCase.path, got, testCase.want)
 			}
 		})
@@ -344,11 +354,31 @@ func TestEnrichExecutable(t *testing.T) {
 			expectedName:       "job.sh",
 		},
 		{
-			name:               "an execve of a descriptor path keeps the path",
+			name:               "an execve of a descriptor path is named by its file",
 			filename:           filenameBytes("/dev/fd/5"),
 			exeName:            "crun",
-			expectedExecutable: "/dev/fd/5",
-			expectedName:       "5",
+			expectedExecutable: "crun",
+			expectedName:       "crun",
+		},
+		{
+			name:               "systemd's executor, run from a descriptor of its own",
+			filename:           filenameBytes("/proc/self/fd/15"),
+			exeName:            "systemd-executor",
+			expectedExecutable: "systemd-executor",
+			expectedName:       "systemd-executor",
+		},
+		{
+			name:               "a program re-executing itself",
+			filename:           filenameBytes("/proc/self/exe"),
+			exeName:            "podman",
+			expectedExecutable: "podman",
+			expectedName:       "podman",
+		},
+		{
+			name:               "a failed exec through a link keeps the link",
+			filename:           filenameBytes("/proc/self/exe"),
+			expectedExecutable: "/proc/self/exe",
+			expectedName:       "exe",
 		},
 	}
 

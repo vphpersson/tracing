@@ -59,9 +59,10 @@ func EnrichWithExecveEvent(base *schema.Base, event *tracing_service.BpfExecveEv
 
 	path := cString(event.Filename[:])
 	executable := path
-	// An exec by descriptor alone has no path of its own: the kernel's form of one, /dev/fd/<fd>, says only which
-	// descriptor it was. The name of the file says what ran.
-	if event.SyscallVariant == execveatVariant && isDescriptorPath(path) {
+	// A path through one of the kernel's links says which descriptor or process the program was reached through, not
+	// what it was: an exec by descriptor alone, whose path the kernel gives as /dev/fd/<fd>, systemd starting its
+	// executor from /proc/self/fd/<fd>, a program re-executing itself as /proc/self/exe. The name of the file says.
+	if isLinkPath(path) {
 		if name := cString(event.ExeName[:]); name != "" {
 			executable = name
 		}
@@ -144,14 +145,35 @@ func cString(field []byte) string {
 	return string(field)
 }
 
-// isDescriptorPath reports whether path is the kernel's path of an exec by descriptor alone: /dev/fd/<fd>, with
-// nothing after the number.
-func isDescriptorPath(path string) bool {
-	number, found := strings.CutPrefix(path, "/dev/fd/")
-	if !found || number == "" {
+// isLinkPath reports whether path reaches a program only through one of the kernel's links: /dev/fd/<fd>, and
+// /proc/<pid>/fd/<fd> and /proc/<pid>/exe with <pid> a number, self or thread-self. A path that goes on past the
+// link (/dev/fd/<fd>/job.sh, relative to a directory descriptor) names its file itself.
+func isLinkPath(path string) bool {
+	if number, found := strings.CutPrefix(path, "/dev/fd/"); found {
+		return isNumber(number)
+	}
+
+	rest, found := strings.CutPrefix(path, "/proc/")
+	if !found {
 		return false
 	}
-	for _, character := range number {
+	process, rest, found := strings.Cut(rest, "/")
+	if !found || (process != "self" && process != "thread-self" && !isNumber(process)) {
+		return false
+	}
+	if rest == "exe" {
+		return true
+	}
+	number, found := strings.CutPrefix(rest, "fd/")
+	return found && isNumber(number)
+}
+
+// isNumber reports whether text is a decimal number.
+func isNumber(text string) bool {
+	if text == "" {
+		return false
+	}
+	for _, character := range text {
 		if character < '0' || character > '9' {
 			return false
 		}
